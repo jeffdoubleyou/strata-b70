@@ -210,27 +210,6 @@ answer (CPU reader, 8 threads, `images: true` in `/health`).
 - The API key defaults to `test` so existing local clients keep working. Change `API_KEY` before
   exposing the port beyond a trusted LAN.
 
-## Before making this repo public
-
-No real secrets are in this repository: the files contain only the placeholder API key `test`
-(`strata-qwen4` default and `configs/launch-preset.json`), container paths (`/models`, `/data`,
-`/opt/strata`), and public Hugging Face URLs/revisions. If you change the API key, keep the new value
-out of git (the volume's preset and `state/api-key` are not tracked).
-
-Do **not** commit:
-
-- Model weights (`*.gguf`, `trunk40.gguf`, `mmproj`), the prepared pack, the MTP runtime or the
-  `strata-vision` binary — they are huge and the model has its own license terms.
-- The Docker volume `strata-data` (the API key in `state/api-key` and the preset, conversation
-  spill/cache data, engine logs which may contain prompts and local paths).
-- `~/.cache/huggingface` (contains the HF token and the models), `~/.config/gh/hosts.yml` (GitHub
-  token), `.env` files, any shell history.
-- Machine-specific paths or hostnames you would rather not publish (the defaults in the script use
-  `$HOME` and env overrides; the README names only the CPU/RAM and GPU model).
-
-Check the git author email before publishing: this repo's first commit uses the GitHub noreply
-address, not a work email.
-
 ## Credits and licenses
 
 - [Strata](https://github.com/Niko1221/Strata) — MIT License (Niko1221 and the Strata contributors).
