@@ -1,0 +1,240 @@
+# Strata + Qwen4-35B-A3B on Intel Arc Pro B70 (SYCL, Docker)
+
+Tooling and configs for serving **Qwen4-35B-A3B** (Unsloth `UD-Q4_K_XL` GGUF) on an **Intel Arc
+Pro B70 32 GB** (Battlemage, `xe` driver) with [Strata](https://github.com/Niko1221/Strata) in
+Docker, on its SYCL engine. Pictures (CPU reader), the MTP draft layer, up to 2 parallel requests,
+12 conversation-cache slots and 256K context are enabled.
+
+Tested 2026-12-06/18 with:
+
+| | |
+| --- | --- |
+| GPU | Intel Arc Pro B70 32 GB (30.3 GiB usable VRAM), PCI `8086:e223`, `xe` driver |
+| Host | AMD Ryzen 5 5500, 61 GB RAM, Ubuntu 26.04, Docker with `/dev/dri` passthrough |
+| Image | `ghcr.io/niko1221/strata:0.2.28-sycl` (engine 0.1.74, `strata-q4-lite` component) |
+| Model | [Unsloth Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) `UD-Q4_K_XL` + `mmproj-BF16.gguf` |
+| Reader | `strata-vision` built from the same Strata source tree (`terminal/tools/vision`) |
+
+Pin the image tag (`0.2.28-sycl`). At the time of writing `latest-sycl` still pointed at an
+older release whose image had no `q4_lite` (Qwen4) SYCL engine.
+
+## Files
+
+| Path | What it is |
+| --- | --- |
+| `strata-qwen4` | The launcher: prepares missing files, starts the container, keeps the run config in sync. Install to `~/bin/strata-qwen4`. |
+| `configs/run-config.json` | The run config the container's server starts from (copied from `/data/install/` of the volume; container paths only). |
+| `configs/launch-preset.json` | The launcher preset (`docker-qwen4`) saved in the volume. The `api_key` there is the placeholder `test`; change it if you want a real key. |
+| `.gitignore` | Keeps model weights, binaries, logs and secrets out of git. |
+
+## Quick start
+
+1. **Model files** in a folder (`MODEL_DIR`; default `~/src/Strata-data/models/qwen4-files/UD-Q4_K_XL`):
+   `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`, `Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf`
+   (the PLE table) and `mmproj-BF16.gguf`. They may be symlinks/hard links to a Hugging Face cache.
+
+   ```sh
+   hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir "$MODEL_DIR" \
+     --include "UD-Q4_K_XL/*.gguf" --include "mmproj-BF16.gguf"
+   ```
+
+2. **Build the picture reader** once, from a Strata source tree (it is not in the SYCL image; a
+   build older than 0.2.25 fails on this model's `qwen4` tokenizer):
+
+   ```sh
+   cmake -S terminal/tools/vision -B build-vision-q4 -G Ninja \
+     -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
+   cmake --build build-vision-q4 --target strata-vision -j 8
+   ```
+
+   The launcher expects it at `~/src/Strata/build-vision-q4/bin/strata-vision`; point `VISION_BIN`
+   elsewhere if needed.
+
+3. **Install and start:**
+
+   ```sh
+   cp strata-qwen4 ~/bin/strata-qwen4 && chmod +x ~/bin/strata-qwen4
+   ~/bin/strata-qwen4
+   ```
+
+The first run prepares the engine files (several minutes; needs ~27 GB free in the Docker volume)
+and takes ~1–2 minutes to load the model. Later starts skip preparation and load in ~45 s.
+
+## Use
+
+```sh
+~/bin/strata-qwen4                # start / restart (pulls the image first)
+CONTEXT=512k ~/bin/strata-qwen4   # another context length
+KV=q4_0 ~/bin/strata-qwen4        # int8 (default), fp16, k8v4, q4_0
+CONV_SLOTS=4 ~/bin/strata-qwen4   # conversation-cache slots (default 12; engine default 4)
+PARALLEL=1 ~/bin/strata-qwen4     # one request at a time (default 2 parallel requests)
+docker stop strata                # stop
+docker exec -it strata strata monitor
+docker exec strata strata launch --show-key --preset docker-qwen4
+```
+
+Client settings:
+
+| Setting | Value |
+| --- | --- |
+| OpenAI base URL | `http://127.0.0.1:8123/v1` |
+| Anthropic base URL | `http://127.0.0.1:8123` (no `/v1`) |
+| API key | `test` by default — set `API_KEY=...` on the launcher |
+| Model id | `qwen4-35b-a3b-ud-q4_k_xl` |
+
+The container publishes `0.0.0.0:8123` on the host and uses the `strata-lan` bridge network
+(`enable_ip_masquerade=false`): published ports work for LAN clients, while the container itself has
+no outbound internet route. With the default key `test`, treat the port as LAN-trusted only; use a
+long key and/or bind to localhost if that is not acceptable.
+
+### Launcher environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `API_KEY` | `test` | Server API key (stored in the preset and the volume). |
+| `PORT` | `8123` | Host port mapped to the container's 8080. |
+| `VERSION` | `0.2.28-sycl` | Strata image tag. |
+| `CONTEXT` | `256k` | `--max-context` **per slot** (preset and run config are kept in step). |
+| `KV` | `int8` | `int8`, `fp16`, `k8v4` or `q4_0` (`fp8` is CUDA-only). |
+| `CONV_SLOTS` | `12` | `--conversation-cache-slots` (engine default 4). |
+| `PARALLEL` | `2` | Requests served at once via `--batch N` (1..8; 1 = one at a time). |
+| `MODEL_DIR` | `~/src/Strata-data/models/qwen4-files/UD-Q4_K_XL` | Folder holding the two shards + `mmproj-BF16.gguf`. Mounted at `/models`. |
+| `VISION_BIN` | `~/src/Strata/build-vision-q4/bin/strata-vision` | CPU picture reader, copied into the volume. |
+| `PRESET` | `docker-qwen4` | Saved preset name in the volume. |
+| `NETWORK` | `strata-lan` | Docker network (created with NAT off if missing). |
+| `VOLUME` | `strata-data` | Docker volume for `/data`. |
+| `SHM_SIZE` | `2g` | Shared memory for the container. |
+
+## How it works
+
+### The Intel Qwen4 gap
+
+The released Terminal refuses `setup.py --backend sycl` for Qwen4-35B-A3B ("not offered on Intel
+Arc cards in this release"), even though the SYCL image ships the `q4_lite` engine. The supported
+Intel route in `docs/DOCKER.md` is "prepared model files": the launcher prepares them with the same
+tools `setup.py` uses and lets `strata launch` adopt them (`strata_cli/launch/adopt.py`).
+
+What `strata-qwen4` prepares once (in the `strata-data` volume unless noted):
+
+| Prepared item | Tool | Where |
+| --- | --- | --- |
+| `trunk40.gguf` — 40-block trunk view | `tools/qwen4_split_gguf.py` | beside the model files |
+| pack + tokenizer | `tools/iq_pack.py --compat-bf16` | volume `Strata-data/packs/qwen4-35b-a3b-ud-q4_k_xl/` |
+| `expert-profile-40x256.bin` | `qwen4_family.write_uniform_profile` | beside the model files |
+| MTP draft runtime (`mtp-rt`, ~0.9 GB) | `tools/mtp_fetch.py` → `mtp_pack.py --experts q8_0` → `mtp_rt.py` | volume `Strata-data/models/qwen4-35b-a3b/mtp-rt/` (fetches from HF at the pinned Qwen revision) |
+| `strata-vision` picture reader | copied from the host build | volume `Strata-data/bin/strata-vision` |
+
+### Adopted run config and the Intel extras
+
+The adopt path writes a minimal Qwen4 run config. The launcher patches it on every start
+(idempotently) with the things this card needs, and keeps the preset and config agreeing so the
+launcher does not re-adopt on restart:
+
+- `--stream-experts` — on `xe` the GPU faults on pageable host memory; the engine streams experts
+  from the GGUF into the expert cache. `--vram-reserve-mib 2048`.
+- MTP drafter key (`qwen4_mtp`, mode `auto`, K=3): the server adds `--mtp <rt> --spec 3 --spec-min-p 0.5`.
+- `--vision` plus the run config's `vision` section (CPU reader, `gpu: false`, 8 threads).
+- `--conversation-cache-slots 12`; the RAM budget stays automatic (`--conversation-cache-mib`, sized
+  from free RAM at every start; 8–9 GiB on this PC).
+- `--batch 2` for two parallel requests. The preset's own `parallel` stays 1 because the Terminal
+  only offers `--parallel` for `.strata` builds and would print a misleading "answers one request at
+  a time" warning; the qwen4exp engine's flag is `--batch N`.
+
+The effective engine command line is in `configs/run-config.json` plus the server-added flags:
+
+```
+strata --serve --pack /data/Strata-data/packs/qwen4-35b-a3b-ud-q4_k_xl \
+  --native /models/trunk40.gguf --native-dense-gguf /models/trunk40.gguf \
+  --ple-gguf /models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
+  --expert-profile /models/expert-profile-40x256.bin --expert-cache auto \
+  --prefill 4096 --vram-reserve-mib 2048 --kv int8 --max-context 262144 \
+  --kv-resident 32768 --stream-experts --vision --conversation-cache-slots 12 \
+  --batch 2 --conversation-cache-mib <auto> \
+  --mtp /data/Strata-data/models/qwen4-35b-a3b/mtp-rt --spec 3 --spec-min-p 0.5
+```
+
+### Context and parallel requests
+
+Each batch slot gets its **own full session at `--max-context`**; context is not divided between
+slots. At 256K and 2 slots, `/slots` reports `n_ctx: 262144` for both. What grows is memory:
+
+- VRAM: 0.77 GiB per slot session (1.54 GiB for two), taken from the expert cache; all 10,240
+  experts still fit and ~4.2 GiB VRAM stays free.
+- RAM: each slot's streamed K/V is pinned (~2.58 GiB per slot at 256K int8).
+
+MTP drafts run while a single request is active; inside a 2-slot batch window the engine decodes
+one token per slot per window without drafts, and a request left alone returns to the solo path
+with drafts. Requests beyond `PARALLEL` wait for a free slot.
+
+### Conversation cache
+
+`--conversation-cache-slots 12` lets up to 12 finished conversations stay parked in RAM for reuse
+on the next turn (the engine's default is 4). The memory budget is automatic; a full 256K
+conversation is ~2.3 GB, so with an ~8–9 GiB budget the oldest long conversations are evicted (or
+spilled to the SSD tier under `Strata-data/conversation-spill/`). Raising `CONV_SLOTS` only raises
+the cap, not the RAM budget.
+
+## Measured on this machine
+
+Arc Pro B70 32 GB, Ryzen 5 5500, 61 GB RAM; 256K context, int8 KV, MTP on, 2 slots unless noted.
+
+| Test | Result |
+| --- | --- |
+| short reply, 60 tokens | 116.6 tok/s decode |
+| 300-token prose continuation | 87.2 tok/s, 161 of 209 drafts accepted |
+| 4,050-token prompt | 1,854 tok/s prefill, needle correct, 101 tok/s decode |
+| one request alone (150 tokens) | 126 tok/s decode (MTP drafts on) |
+| two requests at once (150 tokens each) | ~49 and ~57 tok/s each, both done in 3.5 s wall (solo 1.5 s) |
+| VRAM free after load | 4.2 GiB (2 slots) / 5.8–6.0 GiB (1 slot) |
+| `/slots` | 2 slots, each `n_ctx: 262144`; `concurrency.serving` 2 |
+
+Without MTP and `--stream-experts` the same 300-token reply ran at 44.5 tok/s.
+
+Pictures: the green-square test answered "Green"; a 1024-wide screenshot took 0.5–4 s for encode +
+answer (CPU reader, 8 threads, `images: true` in `/health`).
+
+## Caveats
+
+- Strata prints: "The Arc Pro B70 is a B-series Arc card. It is new to Strata and we have not tested
+  it ourselves, so pictures or long answers may fail on it." It ran here without failures in the
+  tests above, but that is one machine.
+- This workaround depends on the 0.2.28 layout: the image pin, the `q4_lite` component id, the
+  adopt path, the preset/config JSON paths. Re-check after a Strata upgrade; the upstream fix would
+  be to allow `--backend sycl` for Qwen4 in `setup.py`, at which point `strata launch` alone should
+  work and the patch step (including vision/MTP/stream-experts/batch) can be revisited.
+- The MTP runtime is fetched from Hugging Face on first preparation (the launcher's one-off
+  container uses the default Docker network for that; the serving container is on `strata-lan` with
+  no outbound internet). A wiped volume needs internet again for that step.
+- The `strata-vision` build must match the model's `qwen4` tokenizer (0.2.25 or newer). Build it
+  from the same Strata tree as the image tag when possible.
+- The API key defaults to `test` so existing local clients keep working. Change `API_KEY` before
+  exposing the port beyond a trusted LAN.
+
+## Before making this repo public
+
+No real secrets are in this repository: the files contain only the placeholder API key `test`
+(`strata-qwen4` default and `configs/launch-preset.json`), container paths (`/models`, `/data`,
+`/opt/strata`), and public Hugging Face URLs/revisions. If you change the API key, keep the new value
+out of git (the volume's preset and `state/api-key` are not tracked).
+
+Do **not** commit:
+
+- Model weights (`*.gguf`, `trunk40.gguf`, `mmproj`), the prepared pack, the MTP runtime or the
+  `strata-vision` binary — they are huge and the model has its own license terms.
+- The Docker volume `strata-data` (the API key in `state/api-key` and the preset, conversation
+  spill/cache data, engine logs which may contain prompts and local paths).
+- `~/.cache/huggingface` (contains the HF token and the models), `~/.config/gh/hosts.yml` (GitHub
+  token), `.env` files, any shell history.
+- Machine-specific paths or hostnames you would rather not publish (the defaults in the script use
+  `$HOME` and env overrides; the README names only the CPU/RAM and GPU model).
+
+Check the git author email before publishing: this repo's first commit uses the GitHub noreply
+address, not a work email.
+
+## Credits and licenses
+
+- [Strata](https://github.com/Niko1221/Strata) — MIT License (Niko1221 and the Strata contributors).
+- Qwen4-35B-A3B — Qwen's base model terms (see the model card of `Qwen/Qwen4-35B-A3B` at revision
+  `849378c8db0d4537b7c6731738147378729d8920`).
+- Unsloth `Qwen4-35B-A3B-GGUF` — the `UD-Q4_K_XL` quant used here, plus the model's
+  `mmproj-BF16.gguf` picture tower.

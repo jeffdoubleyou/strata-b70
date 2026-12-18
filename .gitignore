@@ -1,0 +1,23 @@
+# Model weights and prepared artifacts (large; keep them out of git)
+*.gguf
+*.gguf.part
+*.strata
+*.safetensors
+*.bin
+*.part
+
+# Built binaries and build trees
+strata-vision
+strata
+build-*/
+out-*/
+cmake-build-*/
+
+# Local data, logs and secrets (never commit these)
+.env
+*.log
+secrets/
+token
+hosts.yml
+api-key
+state/

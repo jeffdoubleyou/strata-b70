@@ -1,0 +1,258 @@
+#!/bin/bash
+# Strata, Qwen4-35B-A3B (Unsloth UD-Q4_K_XL), Intel Arc (SYCL), in Docker.
+#
+# Why this is not just `strata launch --family qwen4-35b-a3b`: the released Terminal does not
+# prepare Qwen4 for an Intel Arc card (setup.py refuses --backend sycl for this family), so the
+# model is prepared here with the same tools setup.py uses, and the launch takes the
+# "prepared files" path that docs/DOCKER.md describes for Arc cards.
+#
+# Model files stay where they are (the HF cache, hard-linked once into $MODEL_DIR).
+# Everything prepared (trunk view, pack, MTP runtime) lives in the docker volume.
+set -euo pipefail
+
+PORT="${PORT:-8123}"
+VERSION="${VERSION:-0.2.28-sycl}"
+FAMILY="qwen4-35b-a3b"
+MODEL="UD-Q4_K_XL"
+API_KEY="${API_KEY:-test}"
+KV="${KV:-int8}"
+case "$KV" in
+  int8|fp16|k8v4|q4_0) ;;
+  *) echo "[X] KV=$KV is not one of int8, fp16, k8v4, q4_0 (fp8 is CUDA-only)" >&2; exit 2 ;;
+esac
+CONV_SLOTS="${CONV_SLOTS:-12}"          # --conversation-cache-slots (the engine's own default is 4)
+case "$CONV_SLOTS" in
+  ''|*[!0-9]*) echo "[X] CONV_SLOTS=$CONV_SLOTS is not a whole number" >&2; exit 2 ;;
+esac
+PARALLEL="${PARALLEL:-2}"               # requests decoded together via the engine's --batch N (1 = one at a time)
+case "$PARALLEL" in
+  ''|*[!0-9]*) echo "[X] PARALLEL=$PARALLEL is not a whole number" >&2; exit 2 ;;
+esac
+if [ "$PARALLEL" -lt 1 ] || [ "$PARALLEL" -gt 8 ]; then
+  echo "[X] PARALLEL=$PARALLEL is outside 1..8 (the engine's batch slots)" >&2; exit 2
+fi
+CONTEXT="${CONTEXT:-256k}"
+case "$CONTEXT" in
+  *[kK]) CONTEXT_TOKENS=$(( ${CONTEXT%[kK]} * 1024 )) ;;
+  *)     CONTEXT_TOKENS="$CONTEXT" ;;
+esac
+PRESET="${PRESET:-docker-qwen4}"
+NETWORK="${NETWORK:-strata-lan}"
+VOLUME="${VOLUME:-strata-data}"
+SHM_SIZE="${SHM_SIZE:-2g}"
+IMAGE="ghcr.io/niko1221/strata:${VERSION}"
+MODEL_DIR="${MODEL_DIR:-$HOME/src/Strata-data/models/qwen4-files/${MODEL}}"
+VISION_BIN="${VISION_BIN:-$HOME/src/Strata/build-vision-q4/bin/strata-vision}"
+
+SHARD1="Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+SHARD2="Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+TRUNK="trunk40.gguf"
+MMPROJ="mmproj-BF16.gguf"
+PROFILE="expert-profile-40x256.bin"
+PACK_NAME="qwen4-35b-a3b-ud-q4_k_xl"
+
+die() { echo "[X] $*" >&2; exit 1; }
+say() { echo "$*"; }
+
+[ -d "$MODEL_DIR" ] || die "model folder $MODEL_DIR is missing"
+[ -f "$MODEL_DIR/$SHARD1" ] || die "$MODEL_DIR/$SHARD1 is missing"
+[ -f "$MODEL_DIR/$SHARD2" ] || die "$MODEL_DIR/$SHARD2 is missing (it holds the PLE table)"
+[ -f "$MODEL_DIR/$MMPROJ" ] || die "$MODEL_DIR/$MMPROJ is missing (pictures need it)"
+
+say "Pulling $IMAGE ..."
+docker pull "$IMAGE" >/dev/null
+
+# LAN network without outbound NAT: published ports still work, the container cannot phone home.
+if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
+  say "Creating network $NETWORK (published ports, no internet NAT)..."
+  docker network create --driver bridge \
+    -o com.docker.network.bridge.enable_ip_masquerade=false "$NETWORK" >/dev/null
+fi
+
+say "Stopping old servers..."
+for c in strata llama-server; do
+  docker stop "$c" >/dev/null 2>&1 || true
+  docker rm "$c" >/dev/null 2>&1 || true
+done
+
+install_exists() {
+  docker run --rm -v "$VOLUME:/data" alpine sh -c "[ -f /data/install/strata-${PACK_NAME}.json ]"
+}
+
+run_args() {
+  echo --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" \
+    -p "0.0.0.0:${PORT}:8080" --ulimit memlock=-1:-1 --shm-size "$SHM_SIZE" \
+    --stop-timeout 120 -v "$VOLUME:/data" -v "$MODEL_DIR:/models" \
+    -e API_KEY="$API_KEY" -e PRESET="$PRESET"
+}
+
+# ---- one-time preparation: the trunk view, the pack, the MTP runtime, the vision reader
+say "Preparing model files (first run takes a few minutes; later runs skip what exists)..."
+vision_mount=()
+if [ -f "$VISION_BIN" ]; then vision_mount=(-v "$VISION_BIN:/vision-bin:ro"); fi
+docker run -i --rm \
+  -v "$MODEL_DIR:/models" -v "$VOLUME:/data" "${vision_mount[@]}" \
+  -e PACK_NAME="$PACK_NAME" -e SHARD1="$SHARD1" -e TRUNK="$TRUNK" -e MMPROJ="$MMPROJ" -e PROFILE="$PROFILE" \
+  --entrypoint /opt/strata/terminal/python/bin/python3 "$IMAGE" - <<'PY'
+import os, shutil, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "/opt/strata/terminal")
+tool = Path("/opt/strata/terminal/tools")
+models, data = Path("/models"), Path("/data")
+pack = data / "Strata-data/packs" / os.environ["PACK_NAME"]
+trunk = models / os.environ["TRUNK"]
+
+say = lambda m: print("  " + m, flush=True)
+def run(cmd):
+    say("$ " + " ".join(str(c) for c in cmd))
+    r = subprocess.run([str(c) for c in cmd])
+    if r.returncode:
+        sys.exit(r.returncode)
+
+if not trunk.is_file():
+    run([sys.executable, tool / "qwen4_split_gguf.py", "--gguf", models / os.environ["SHARD1"], "--out", trunk])
+if not (pack / "native_experts.txt").is_file() or not (pack / "tokenizer" / "vocab.json").is_file():
+    run([sys.executable, tool / "iq_pack.py", "--gguf", trunk, "--out", pack, "--compat-bf16"])
+
+profile = models / os.environ["PROFILE"]
+if not profile.is_file():
+    from strata_control import qwen4_family
+    qwen4_family.write_uniform_profile(profile)
+    say("wrote " + str(profile))
+
+rt = data / "Strata-data/models/qwen4-35b-a3b/mtp-rt"
+if not (rt / "dense.bin").is_file():
+    from strata_control import qwen4_family
+    work = data / "Strata-data/models/qwen4-35b-a3b/mtp-bf16"
+    work.mkdir(parents=True, exist_ok=True)
+    repo = f"https://huggingface.co/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"
+    run([sys.executable, tool / "mtp_fetch.py", "fetch", "--out", work, "--repo", repo])
+    run([sys.executable, tool / "mtp_pack.py", "--src", work, "--experts", "q8_0", "--out", work / "mtp-q8_0.gguf"])
+    run([sys.executable, tool / "mtp_rt.py", "--gguf", work / "mtp-q8_0.gguf", "--out", rt])
+    shutil.rmtree(work, ignore_errors=True)
+
+vision = Path("/data/Strata-data/bin/strata-vision")
+vision.parent.mkdir(parents=True, exist_ok=True)
+if Path("/vision-bin").is_file():
+    shutil.copy2("/vision-bin", vision)
+    vision.chmod(0o755)
+    say("installed the picture reader " + str(vision))
+PY
+
+# ---- first start: let the launcher adopt the prepared files and write the run config
+if ! install_exists; then
+  say "Writing the run settings (one time, Intel Arc prepared-files path)..."
+  docker run -d --name strata $(run_args) \
+    -e FAMILY="$FAMILY" -e MODEL="$MODEL" -e MODEL_PATH=/models -e VISION=on -e KV="$KV" \
+    -e CONTEXT="$CONTEXT" -e TUNE=skip -e PARALLEL=1 "$IMAGE" >/dev/null
+  for i in $(seq 1 150); do
+    if docker logs strata 2>&1 | grep -q "Strata is serving"; then break; fi
+    if ! docker ps --format '{{.Names}}' | grep -qx strata; then
+      docker logs strata 2>&1 | tail -40 >&2; die "setup stopped (see the lines above)"
+    fi
+    sleep 2
+  done
+  docker stop strata >/dev/null; docker rm strata >/dev/null
+fi
+
+# ---- the launcher re-adopts the files on a settings change and drops the Intel extras:
+#      put them back every start (idempotent), then start from the saved config only.
+docker run -i --rm -v "$VOLUME:/data" \
+  -e HAVE_VISION="$([ -f "$MODEL_DIR/$MMPROJ" ] && [ -f "$VISION_BIN" ] && echo 1 || echo 0)" \
+  -e CTX="$CONTEXT_TOKENS" -e CONV_SLOTS="$CONV_SLOTS" -e PARALLEL="$PARALLEL" -e KV="$KV" \
+  --entrypoint /opt/strata/terminal/python/bin/python3 "$IMAGE" - <<'PY'
+import json, os
+from pathlib import Path
+root = Path("/data")
+paths = [root / "install/strata-qwen4-35b-a3b-ud-q4_k_xl.json",
+         root / "state/strata/launch/docker-qwen4.json"]
+MTP = "/data/Strata-data/models/qwen4-35b-a3b/mtp-rt"
+VISION = {"exe": "/data/Strata-data/bin/strata-vision", "mmproj": "/models/mmproj-BF16.gguf",
+          "model": "/models/trunk40.gguf", "gpu": False, "max_tokens": 300, "threads": 8}
+vision = os.environ.get("HAVE_VISION") == "1"
+ctx = str(int(os.environ["CTX"]))
+slots = str(int(os.environ["CONV_SLOTS"]))
+parallel = int(os.environ["PARALLEL"])
+kv = os.environ["KV"]
+
+def fix(args):
+    a = [str(x) for x in args]
+    if "--max-context" in a:
+        a[a.index("--max-context") + 1] = ctx
+    if "--kv" in a:
+        a[a.index("--kv") + 1] = kv
+    else:
+        a += ["--kv", kv]
+    if "--conversation-cache-slots" in a:
+        a[a.index("--conversation-cache-slots") + 1] = slots
+    else:
+        a += ["--conversation-cache-slots", slots]
+    # the qwen4exp engine's own flag is --batch N (aliases --slots, --parallel): one batch window, N requests
+    for flag in ("--batch", "--slots", "--parallel"):
+        while flag in a:
+            i = a.index(flag)
+            del a[i:i + 2 if i + 1 < len(a) and not str(a[i + 1]).startswith("--") else i + 1]
+    if parallel > 1:
+        a += ["--batch", str(parallel)]
+    if "--stream-experts" not in a:
+        a.append("--stream-experts")
+    if "--vram-reserve-mib" in a:
+        a[a.index("--vram-reserve-mib") + 1] = "2048"
+    else:
+        a += ["--vram-reserve-mib", "2048"]
+    if vision and "--vision" not in a:
+        a.append("--vision")
+    return a
+
+for p in paths:
+    if not p.is_file():
+        continue
+    j = json.loads(p.read_text())
+    for k in ("args", "args_derived", "args_written"):
+        if isinstance(j.get(k), list):
+            j[k] = fix(j[k])
+    j["qwen4_mtp"] = MTP
+    j["qwen4_mtp_mode"] = "auto"
+    j["qwen4_mtp_spec"] = 3
+    j["parallel"] = parallel
+    if vision:
+        j["vision"] = VISION
+    else:
+        j.pop("vision", None)
+    p.write_text(json.dumps(j, indent=1) + "\n")
+
+preset = root / "config/strata/launch-presets/docker-qwen4.json"
+if preset.is_file():
+    p = json.loads(preset.read_text())
+    p["context"] = int(ctx)          # the preset and the run config must agree, or the launcher re-adopts
+    p["kv"] = kv
+    p["parallel"] = 1                # the Terminal offers parallel only for .strata builds and warns otherwise; we use the engine's --batch in the run config
+    p["model_path"] = "/models"
+    p["vision"] = "on" if vision else "off"
+    p["mtp"] = "auto"
+    preset.write_text(json.dumps(p, indent=2) + "\n")
+PY
+
+say "Starting Strata (Qwen4-35B-A3B UD-Q4_K_XL on the Arc card)..."
+docker run -d --name strata --network "$NETWORK" $(run_args) "$IMAGE" >/dev/null
+
+for i in $(seq 1 150); do
+  if docker logs strata 2>&1 | grep -q "Strata is serving"; then
+    say "Strata is up."
+    break
+  fi
+  if ! docker ps --format '{{.Names}}' | grep -qx strata; then
+    echo "Container stopped early:" >&2
+    docker logs strata 2>&1 | tail -40 >&2
+    exit 1
+  fi
+  sleep 2
+done
+
+curl -sS -H "Authorization: Bearer ${API_KEY}" "http://127.0.0.1:${PORT}/v1/models" || true
+echo
+docker logs strata 2>&1 | tail -6
+
+if [ -t 0 ] && [ -t 1 ]; then
+  docker exec -it strata strata monitor
+fi
