@@ -2,8 +2,9 @@
 
 Tooling and configs for serving **Qwen4-35B-A3B** (Unsloth `UD-Q4_K_XL` GGUF) on an **Intel Arc
 Pro B70 32 GB** (Battlemage, `xe` driver) with [Strata](https://github.com/Niko1221/Strata) in
-Docker, on its SYCL engine. Pictures (CPU reader), the MTP draft layer, up to 2 parallel requests,
-12 conversation-cache slots and 256K context are enabled.
+Docker, on its SYCL engine. Pictures (CPU reader), the MTP draft layer, 12 conversation-cache slots
+and 256K context are enabled. Parallel requests (`--batch N`) are opt-in and default to 1: the
+0.1.74 engine stalls long prompts in a batch slot (see Caveats).
 
 Tested 2026-12-06/18 with:
 
@@ -67,7 +68,7 @@ and takes ~1–2 minutes to load the model. Later starts skip preparation and lo
 CONTEXT=512k ~/bin/strata-qwen4   # another context length
 KV=q4_0 ~/bin/strata-qwen4        # int8 (default), fp16, k8v4, q4_0
 CONV_SLOTS=4 ~/bin/strata-qwen4   # conversation-cache slots (default 12; engine default 4)
-PARALLEL=1 ~/bin/strata-qwen4     # one request at a time (default 2 parallel requests)
+PARALLEL=2 ~/bin/strata-qwen4     # two batch slots, opt-in (default 1: one request at a time)
 docker stop strata                # stop
 docker exec -it strata strata monitor
 docker exec strata strata launch --show-key --preset docker-qwen4
@@ -97,7 +98,7 @@ long key and/or bind to localhost if that is not acceptable.
 | `CONTEXT` | `256k` | `--max-context` **per slot** (preset and run config are kept in step). |
 | `KV` | `int8` | `int8`, `fp16`, `k8v4` or `q4_0` (`fp8` is CUDA-only). |
 | `CONV_SLOTS` | `12` | `--conversation-cache-slots` (engine default 4). |
-| `PARALLEL` | `2` | Requests served at once via `--batch N` (1..8; 1 = one at a time). |
+| `PARALLEL` | `1` | Requests served at once via `--batch N` (1..8; 1 = one at a time). 2 is opt-in; read Caveats first. |
 | `MODEL_DIR` | `~/src/Strata-data/models/qwen4-files/UD-Q4_K_XL` | Folder holding the two shards + `mmproj-BF16.gguf`. Mounted at `/models`. |
 | `VISION_BIN` | `~/src/Strata/build-vision-q4/bin/strata-vision` | CPU picture reader, copied into the volume. |
 | `PRESET` | `docker-qwen4` | Saved preset name in the volume. |
@@ -136,9 +137,9 @@ launcher does not re-adopt on restart:
 - `--vision` plus the run config's `vision` section (CPU reader, `gpu: false`, 8 threads).
 - `--conversation-cache-slots 12`; the RAM budget stays automatic (`--conversation-cache-mib`, sized
   from free RAM at every start; 8–9 GiB on this PC).
-- `--batch 2` for two parallel requests. The preset's own `parallel` stays 1 because the Terminal
-  only offers `--parallel` for `.strata` builds and would print a misleading "answers one request at
-  a time" warning; the qwen4exp engine's flag is `--batch N`.
+- `--batch N` only when `PARALLEL` is above 1 (default 1). The preset's own `parallel` stays 1
+  because the Terminal only offers `--parallel` for `.strata` builds and would print a misleading
+  "answers one request at a time" warning; the qwen4exp engine's flag is `--batch N`.
 
 The effective engine command line is in `configs/run-config.json` plus the server-added flags:
 
@@ -149,14 +150,17 @@ strata --serve --pack /data/Strata-data/packs/qwen4-35b-a3b-ud-q4_k_xl \
   --expert-profile /models/expert-profile-40x256.bin --expert-cache auto \
   --prefill 4096 --vram-reserve-mib 2048 --kv int8 --max-context 262144 \
   --kv-resident 32768 --stream-experts --vision --conversation-cache-slots 12 \
-  --batch 2 --conversation-cache-mib <auto> \
+  --conversation-cache-mib <auto> \
   --mtp /data/Strata-data/models/qwen4-35b-a3b/mtp-rt --spec 3 --spec-min-p 0.5
 ```
 
 ### Context and parallel requests
 
-Each batch slot gets its **own full session at `--max-context`**; context is not divided between
-slots. At 256K and 2 slots, `/slots` reports `n_ctx: 262144` for both. What grows is memory:
+With `PARALLEL=1` (the default) the engine runs one request at a time and has no batch slots.
+
+With `PARALLEL=N` above 1, each batch slot gets its **own full session at `--max-context`**;
+context is not divided between slots. At 256K and 2 slots, `/slots` reports `n_ctx: 262144` for
+both. What grows is memory:
 
 - VRAM: 0.77 GiB per slot session (1.54 GiB for two), taken from the expert cache; all 10,240
   experts still fit and ~4.2 GiB VRAM stays free.
@@ -164,7 +168,8 @@ slots. At 256K and 2 slots, `/slots` reports `n_ctx: 262144` for both. What grow
 
 MTP drafts run while a single request is active; inside a 2-slot batch window the engine decodes
 one token per slot per window without drafts, and a request left alone returns to the solo path
-with drafts. Requests beyond `PARALLEL` wait for a free slot.
+with drafts. Requests beyond `PARALLEL` wait for a free slot. **On engine 0.1.74, the batched prompt
+path is not safe for long prompts** — see Caveats.
 
 ### Conversation cache
 
@@ -176,17 +181,17 @@ the cap, not the RAM budget.
 
 ## Measured on this machine
 
-Arc Pro B70 32 GB, Ryzen 5 5500, 61 GB RAM; 256K context, int8 KV, MTP on, 2 slots unless noted.
+Arc Pro B70 32 GB, Ryzen 5 5500, 61 GB RAM; 256K context, int8 KV, MTP on, `PARALLEL=1` unless noted.
 
 | Test | Result |
 | --- | --- |
-| short reply, 60 tokens | 116.6 tok/s decode |
-| 300-token prose continuation | 87.2 tok/s, 161 of 209 drafts accepted |
+| short reply, 60 tokens | 115.6 tok/s decode |
+| 300-token prose continuation | 123.9–124.6 tok/s, drafts 150/193 and 163/214 accepted |
 | 4,050-token prompt | 1,854 tok/s prefill, needle correct, 101 tok/s decode |
-| one request alone (150 tokens) | 126 tok/s decode (MTP drafts on) |
-| two requests at once (150 tokens each) | ~49 and ~57 tok/s each, both done in 3.5 s wall (solo 1.5 s) |
-| VRAM free after load | 4.2 GiB (2 slots) / 5.8–6.0 GiB (1 slot) |
-| `/slots` | 2 slots, each `n_ctx: 262144`; `concurrency.serving` 2 |
+| 12,900-token prompt + follow-up | 2,638 tok/s prefill, needle correct; follow-up reused 12,896 cached tokens, 0.83 s wall, 107.6 tok/s decode |
+| VRAM free after load | 5.8–6.0 GiB (1 slot) / 4.2 GiB (2 slots, opt-in) |
+| `PARALLEL=2` (opt-in): two 150-token requests | ~49 and ~57 tok/s each, both done in 3.5 s wall (solo 1.5 s) |
+| `PARALLEL=2` (opt-in): `/slots` | 2 slots, each `n_ctx: 262144`; `concurrency.serving` 2 |
 
 Without MTP and `--stream-experts` the same 300-token reply ran at 44.5 tok/s.
 
@@ -195,9 +200,19 @@ answer (CPU reader, 8 threads, `images: true` in `/health`).
 
 ## Caveats
 
+- **`PARALLEL=2` stalls long prompts on engine 0.1.74 (why the default is 1).** With `--batch 2`,
+  every long prompt observed here (12.7K–13.6K tokens) that was parked and then resumed in a batch
+  slot hung: the engine log shows `reading the prompt (batched), done up to token 4096`, then 60 s
+  with no progress, then the server kills the engine (`issue #29`). The log's last message before
+  the stall is `verify: the GPU stopped waiting for the plan for its GPU share (flag A) ... window 4
+  at position 13604 ... the window was discarded (50 waits ran out)`; the container went unhealthy
+  with the model unloaded. It repeated six times across two runs. With `PARALLEL=1` the same
+  12,900-token prompt and its follow-up complete normally (measured above). Use `PARALLEL=2` only
+  if short prompts are all you send, or after moving to an engine where the batched prompt path is
+  fixed.
 - Strata prints: "The Arc Pro B70 is a B-series Arc card. It is new to Strata and we have not tested
-  it ourselves, so pictures or long answers may fail on it." It ran here without failures in the
-  tests above, but that is one machine.
+  it ourselves, so pictures or long answers may fail on it." Besides the `--batch 2` stall above,
+  no failures were seen in the single-slot tests on this one machine.
 - This workaround depends on the 0.2.28 layout: the image pin, the `q4_lite` component id, the
   adopt path, the preset/config JSON paths. Re-check after a Strata upgrade; the upstream fix would
   be to allow `--backend sycl` for Qwen4 in `setup.py`, at which point `strata launch` alone should

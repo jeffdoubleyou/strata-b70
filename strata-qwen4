@@ -24,7 +24,10 @@ CONV_SLOTS="${CONV_SLOTS:-12}"          # --conversation-cache-slots (the engine
 case "$CONV_SLOTS" in
   ''|*[!0-9]*) echo "[X] CONV_SLOTS=$CONV_SLOTS is not a whole number" >&2; exit 2 ;;
 esac
-PARALLEL="${PARALLEL:-2}"               # requests decoded together via the engine's --batch N (1 = one at a time)
+PARALLEL="${PARALLEL:-1}"               # requests decoded together via the engine's --batch N (1 = one at a time).
+                                        # Engine 0.1.74 stalls reading a >4096-token prompt in a batch slot (the GPU
+                                        # waits for a CPU plan that never comes; the server kills it after 60 s), so
+                                        # keep 1 until the engine is upgraded; PARALLEL=2 opts in.
 case "$PARALLEL" in
   ''|*[!0-9]*) echo "[X] PARALLEL=$PARALLEL is not a whole number" >&2; exit 2 ;;
 esac

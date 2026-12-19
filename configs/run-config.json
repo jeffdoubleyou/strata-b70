@@ -28,9 +28,7 @@
   "--stream-experts",
   "--vision",
   "--conversation-cache-slots",
-  "12",
-  "--batch",
-  "2"
+  "12"
  ],
  "cwd": "/opt/strata/terminal",
  "tokenizer": "/data/Strata-data/packs/qwen4-35b-a3b-ud-q4_k_xl/tokenizer",
@@ -55,5 +53,5 @@
  "qwen4_mtp": "/data/Strata-data/models/qwen4-35b-a3b/mtp-rt",
  "qwen4_mtp_mode": "auto",
  "qwen4_mtp_spec": 3,
- "parallel": 2
+ "parallel": 1
 }
