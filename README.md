@@ -26,6 +26,8 @@ older release whose image had no `q4_lite` (Qwen4) SYCL engine.
 | `strata-qwen4` | The launcher: prepares missing files, starts the container, keeps the run config in sync. Install to `~/bin/strata-qwen4`. |
 | `configs/run-config.json` | The run config the container's server starts from (copied from `/data/install/` of the volume; container paths only). |
 | `configs/launch-preset.json` | The launcher preset (`docker-qwen4`) saved in the volume. The `api_key` there is the placeholder `test`; change it if you want a real key. |
+| `configs/run-config-0.2.34-256k-1slot.json`, `configs/run-config-0.2.34-128k-2slots.json` | Example run configs for `0.2.34-sycl` that give comparable (slightly slower) speed: no `--kv-resident`, MTP named (`qwen4_mtp_mode: "on"`), 1 slot at 256K or 2 slots at 128K. |
+| [`docs/versions.md`](docs/versions.md) | 0.2.28-sycl vs 0.2.31–0.2.34-sycl: what changed, why the old config is much slower on the newer engine, measurements, and the config needed to get comparable speed on the newest release. |
 | `.gitignore` | Keeps model weights, binaries, logs and secrets out of git. |
 
 ## Quick start
@@ -198,6 +200,24 @@ Without MTP and `--stream-experts` the same 300-token reply ran at 44.5 tok/s.
 Pictures: the green-square test answered "Green"; a 1024-wide screenshot took 0.5–4 s for encode +
 answer (CPU reader, 8 threads, `images: true` in `/health`).
 
+## Strata versions (0.2.28-sycl vs 0.2.31–0.2.34-sycl)
+
+The launcher pins `0.2.28-sycl` (engine 0.1.74). Control 0.2.30+ stopped writing
+`--kv-resident` on Intel (upstream gate: wrong answers from the first token and 15% slower on a B70)
+and gave Intel its own Drafting Auto rule: Auto = plain + lookup (no MTP) for every Unsloth UD
+build, so our old config starts plain there. With the unchanged 0.2.28 config, `0.2.34-sycl`
+measured 41–47 tok/s decode against 116–125 on 0.2.28; removing `--kv-resident` gave 52–66, and
+naming MTP explicitly (`qwen4_mtp_mode: "on"`, preset `"mtp": "on"`) restored 112–129 tok/s at 1
+slot. Because the new engine keeps the whole K/V in VRAM per slot, 2 slots means 128K per slot
+(solo 108, two concurrent ~49–53 each) to keep nearly all experts cached. `latest-sycl` was stale
+(pre-`q4_lite`) at the time of testing; pin the tag.
+
+Full release map, measurements, the required preset/run-config edits and caveats are in
+[docs/versions.md](docs/versions.md); the resulting example run configs are
+`configs/run-config-0.2.34-256k-1slot.json` and `configs/run-config-0.2.34-128k-2slots.json`.
+The current launcher is not version-aware: `VERSION=0.2.34-sycl` alone re-applies the old tuning
+(MTP auto, keeps `--kv-resident`), so use the examples/manual edits until it is.
+
 ## Caveats
 
 - **`PARALLEL=2` stalls long prompts on engine 0.1.74 (why the default is 1).** With `--batch 2`,
@@ -208,8 +228,8 @@ answer (CPU reader, 8 threads, `images: true` in `/health`).
   at position 13604 ... the window was discarded (50 waits ran out)`; the container went unhealthy
   with the model unloaded. It repeated six times across two runs. With `PARALLEL=1` the same
   12,900-token prompt and its follow-up complete normally (measured above). Use `PARALLEL=2` only
-  if short prompts are all you send, or after moving to an engine where the batched prompt path is
-  fixed.
+  if short prompts are all you send, or after verifying long prompts in a batch slot on a newer
+  engine (long prompts in 0.2.34 batch slots were not tested here).
 - Strata prints: "The Arc Pro B70 is a B-series Arc card. It is new to Strata and we have not tested
   it ourselves, so pictures or long answers may fail on it." Besides the `--batch 2` stall above,
   no failures were seen in the single-slot tests on this one machine.
