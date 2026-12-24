@@ -1,5 +1,10 @@
 # Strata versions: 0.2.28-sycl vs 0.2.31–0.2.34-sycl on the Arc Pro B70 (Linux)
 
+> Later releases: 0.2.37 brought the Qwen4 overhaul and DFlash2 (the 324.3 tok/s B70 Windows
+> "peak" figure), 0.2.41/0.2.42 the Linux Intel Arc packages and the refreshed `0.2.42-sycl`
+> Docker image. See [dflash2-0.2.42.md](dflash2-0.2.42.md) for DFlash2 setup, the Linux B70
+> verify-window crash and its `STRATA_VERIFY_QDEDUP=0` workaround, and the measurements.
+
 Measured 2026-12-18/19 on this machine: Intel Arc Pro B70 32 GB (30.3 GiB usable VRAM, `xe`),
 AMD Ryzen 5 5500, 61 GB RAM, Ubuntu 26.04, Qwen4-35B-A3B `UD-Q4_K_XL`, the same `strata-data`
 volume and model files throughout. Model args otherwise unchanged (`--stream-experts
@@ -133,3 +138,18 @@ requests and single-slot prompts), so keep 1 slot if long prompts and batch slot
 - The paragraph above about the upstream Auto rule (MTP slower than plain on a B70) and our Linux
   measurements disagree in direction; we report both, not a reconciled rule. Measurements above are
   what this one machine produced.
+
+
+## Since 0.2.34: 0.2.37–0.2.42 and DFlash2
+
+- 0.2.37: Qwen4-35B-A3B engine overhaul; DFlash 2 on by default; B70 (Win SYCL) `UD-Q4_K_XL`
+  "324.3 tok/s peak" at 32K TG; BF16 selector on >= 16 GB cards. 0.2.38–40 mostly other models
+  and fixes.
+- 0.2.41: Qwen4 engine 0.1.93 everywhere; Linux B70 GGUF prompt reading +20.6–27.4%.
+- 0.2.42: engine 0.1.94; native Linux x86_64 Intel Arc SYCL packages + refreshed
+  `ghcr.io/niko1221/strata:0.2.42-sycl`; Qwen4 installs on Intel Arc automatically; DFlash2 pack
+  (`RadixArk/Qwen4-35B-A3B-Dflash2`, pinned `e2d5734…`) is fetched by `strata drafting fetch`.
+  On this Linux B70, DFlash2 with default engine flags hits a GPU verify-window fault
+  (`UR_RESULT_ERROR_DEVICE_LOST`); `STRATA_VERIFY_QDEDUP=0` avoids it. Measured with that:
+  142–240 tok/s decode depending on text, 4,146 tok/s prefill at 4K. See
+  [dflash2-0.2.42.md](dflash2-0.2.42.md).

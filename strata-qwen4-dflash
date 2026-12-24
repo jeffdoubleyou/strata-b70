@@ -1,0 +1,164 @@
+#!/bin/bash
+# TEST launcher: Strata 0.2.42-sycl + Qwen4-35B-A3B (UD-Q4_K_XL) + DFlash2 on Intel Arc Pro B70.
+#
+# This is a separate test path from ~/bin/strata-qwen4 (0.2.28-sycl):
+#   - its own Docker volume (default: strata-data-dflash), so the working 0.2.28 volume is untouched
+#   - container name "strata" and port 8123: it stops the 0.2.28 container while testing; running
+#     ~/bin/strata-qwen4 again stops this one and restarts 0.2.28
+#
+# On this Linux B70, engine 0.1.94's resident Qwen4 verify path crashes with DFlash2
+# (UR_RESULT_ERROR_DEVICE_LOST at the first verify window). STRATA_VERIFY_QDEDUP=0 avoids that
+# fault (see docs/versions.md in the strata-b70 repo). DFlash2 also needs one request at a time.
+set -euo pipefail
+
+PORT="${PORT:-8123}"
+VERSION="${VERSION:-0.2.42-sycl}"
+FAMILY="qwen4-35b-a3b"
+MODEL="UD-Q4_K_XL"
+API_KEY="${API_KEY:-test}"
+KV="${KV:-int8}"
+CONTEXT="${CONTEXT:-128k}"
+VISION="${VISION:-off}"                 # off in the speed test; set VISION=on for pictures
+PRESET="${PRESET:-docker-qwen4}"
+NETWORK="${NETWORK:-strata-lan}"
+VOLUME="${VOLUME:-strata-data-dflash}"
+PROD_VOLUME="${PROD_VOLUME:-strata-data}"
+SHM_SIZE="${SHM_SIZE:-2g}"
+BENCH="${BENCH:-1}"
+IMAGE="ghcr.io/niko1221/strata:${VERSION}"
+MODEL_DIR="${MODEL_DIR:-$HOME/src/Strata-data/models/qwen4-files/${MODEL}}"
+
+SHARD2="Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+TRUNK="trunk40.gguf"
+MMPROJ="mmproj-BF16.gguf"
+PROFILE="expert-profile-40x256.bin"
+PACK_REL="/Strata-data/packs/qwen4-35b-a3b-ud-q4_k_xl"
+PACK="/data${PACK_REL}"
+DF2_PACK="/data/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0.pack"
+INSTALL_CFG="/data/install/strata-qwen4-35b-a3b-ud-q4_k_xl.json"
+
+die() { echo "[X] $*" >&2; exit 1; }
+say() { echo "$*"; }
+
+[ -d "$MODEL_DIR" ] || die "model folder $MODEL_DIR is missing"
+for f in "$TRUNK" "$SHARD2" "$MMPROJ" "$PROFILE"; do
+  [ -f "$MODEL_DIR/$f" ] || die "$MODEL_DIR/$f is missing (run ~/bin/strata-qwen4 once to prepare the model files)"
+done
+
+say "Pulling $IMAGE ..."
+docker pull "$IMAGE" >/dev/null
+
+if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
+  say "Creating network $NETWORK (published ports, no internet NAT)..."
+  docker network create --driver bridge \
+    -o com.docker.network.bridge.enable_ip_masquerade=false "$NETWORK" >/dev/null
+fi
+
+say "Stopping old servers (the 0.2.28 container, if running, is only stopped: its volume stays)..."
+for c in strata llama-server; do
+  docker stop "$c" >/dev/null 2>&1 || true
+  docker rm "$c" >/dev/null 2>&1 || true
+done
+
+in_volume() { docker run --rm -v "$VOLUME:/data" alpine sh -c "$1"; }
+
+# ---- prepare the test volume (prepared pack/tokenizer from the 0.2.28 volume; DFlash2 pack from HF)
+if ! in_volume "[ -f $PACK/tokenizer/vocab.json ] && [ -f $PACK/native_experts.txt ]"; then
+  say "Copying the prepared pack/tokenizer from volume $PROD_VOLUME ..."
+  if ! docker run --rm -v "$PROD_VOLUME:/src:ro" -v "$VOLUME:/dst" alpine sh -c \
+      "[ -f /src${PACK_REL}/tokenizer/vocab.json ] && mkdir -p /dst/Strata-data/packs && cp -a /src${PACK_REL} /dst/Strata-data/packs/"; then
+    die "no prepared pack in $PROD_VOLUME ($PACK). Run ~/bin/strata-qwen4 once first, then try again."
+  fi
+fi
+
+if ! in_volume "[ -f $DF2_PACK ]"; then
+  say "Fetching the Qwen4 DFlash2 drafter (0.79 GB download from Hugging Face, packed to 0.41 GB; needs internet)..."
+  docker run --rm --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" -v "$VOLUME:/data" \
+    --entrypoint /opt/strata/terminal/bin/strata "$IMAGE" \
+    drafting fetch --data-dir /data/Strata-data --mode dflash2 --family "$FAMILY" --model "$MODEL" \
+    || die "the DFlash2 drafter could not be fetched (this one-off container needs internet; the server network $NETWORK has none)"
+fi
+
+start_container() {   # start_container NETWORK
+  local net="$1"
+  docker run -d --name strata --network "$net" \
+    --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" \
+    -p "0.0.0.0:${PORT}:8080" --ulimit memlock=-1:-1 --shm-size "$SHM_SIZE" \
+    --stop-timeout 120 -v "$VOLUME:/data" -v "$MODEL_DIR:/models" \
+    -e FAMILY="$FAMILY" -e MODEL="$MODEL" -e MODEL_PATH=/models \
+    -e API_KEY="$API_KEY" -e CONTEXT="$CONTEXT" -e KV="$KV" -e VISION="$VISION" \
+    -e PRESET="$PRESET" -e TUNE=skip -e PARALLEL=1 -e DRAFTING=dflash2 \
+    -e STRATA_VERIFY_QDEDUP=0 \
+    "$IMAGE" >/dev/null
+}
+
+wait_serving() {   # wait_serving SECONDS
+  local limit="${1:-240}" i
+  for ((i=1; i<=limit; i++)); do
+    if docker logs strata 2>&1 | grep -q "Strata is serving"; then return 0; fi
+    if ! docker ps --format '{{.Names}}' | grep -qx strata; then return 1; fi
+    sleep 2
+  done
+  return 1
+}
+
+# First run of a fresh test volume: let the 0.2.42 installer prepare its config on the default bridge
+# (internet if it needs anything). Later starts use $NETWORK (no outbound internet).
+if ! in_volume "[ -f $INSTALL_CFG ]"; then
+  say "First start in $VOLUME: letting Strata 0.2.42 set up the model (a few minutes; internet available for this step)..."
+  start_container bridge
+  if ! wait_serving 360; then
+    echo "Container stopped or never became ready:" >&2
+    docker logs strata 2>&1 | tail -40 >&2
+    in_volume "tail -n 30 /data/state/strata/launch/${PRESET}.engine.log 2>/dev/null" >&2 || true
+    exit 1
+  fi
+  docker stop strata >/dev/null; docker rm strata >/dev/null
+fi
+
+say "Starting Strata $VERSION (Qwen4-35B-A3B + DFlash2, context $CONTEXT, DFl2 only, one request)..."
+start_container "$NETWORK"
+if ! wait_serving 300; then
+  echo "Container stopped or never became ready:" >&2
+  docker logs strata 2>&1 | tail -40 >&2
+  in_volume "tail -n 30 /data/state/strata/launch/${PRESET}.engine.log 2>/dev/null" >&2 || true
+  exit 1
+fi
+say "Strata is up."
+
+# Confirm DFlash2 actually started and show the engine's flags.
+in_volume "grep -a 'DFlash2 drafter on' /data/state/strata/launch/${PRESET}.engine.log | tail -1" || true
+in_volume "grep -a 'engine started:' /data/state/strata/launch/${PRESET}.engine.log | tail -1" | sed 's/.*strata --serve/strata --serve/' || true
+curl -sS -H "Authorization: Bearer ${API_KEY}" "http://127.0.0.1:${PORT}/health" || true
+echo
+
+if [ "$BENCH" = "1" ] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$PORT" "$API_KEY" <<'PY' || true
+import json, sys, time, urllib.request
+port, key = sys.argv[1], sys.argv[2]
+H = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+def chat(prompt, n):
+    req = {"model": "qwen4-35b-a3b-ud-q4_k_xl", "messages": [{"role": "user", "content": prompt}], "max_tokens": n, "temperature": 0}
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(req).encode(), headers=H)
+    d = json.load(urllib.request.urlopen(r, timeout=600))
+    return d.get("timings", {})
+for name, prompt, n in [
+    ("short", "Say hello in exactly three words.", 60),
+    ("prose", "Write a numbered list of 10 facts about Mars, one line each.", 300),
+    ("code", "Write a Python function that merges two sorted lists. Include a docstring and 3 example assertions.", 300),
+    ("numbers", "Output a JSON array of the integers 1 through 300. No prose, just the JSON array.", 900),
+]:
+    t = chat(prompt, n)
+    print(f"  {name:8s} decode {t.get('predicted_per_second', 0):6.1f} tok/s  prompt {t.get('prompt_per_second', 0):6.0f} tok/s  drafts {t.get('draft_n_accepted')}/{t.get('draft_n')}")
+PY
+fi
+
+say ""
+say "  API      http://127.0.0.1:${PORT}/v1   (Anthropic: http://127.0.0.1:${PORT})"
+say "  Key      $API_KEY   (show it: docker exec strata strata launch --show-key --preset $PRESET)"
+say "  Model    qwen4-35b-a3b-ud-q4_k_xl"
+say "  Back to 0.2.28: ~/bin/strata-qwen4   (stops this container, starts the 0.2.28 volume)"
+say "  Monitor  docker exec -it strata strata monitor"
+if [ -t 0 ] && [ -t 1 ] && [ "${MONITOR:-1}" = "1" ]; then
+  docker exec -it strata strata monitor
+fi

@@ -28,6 +28,8 @@ older release whose image had no `q4_lite` (Qwen4) SYCL engine.
 | `configs/launch-preset.json` | The launcher preset (`docker-qwen4`) saved in the volume. The `api_key` there is the placeholder `test`; change it if you want a real key. |
 | `configs/run-config-0.2.34-256k-1slot.json`, `configs/run-config-0.2.34-128k-2slots.json` | Example run configs for `0.2.34-sycl` that give comparable (slightly slower) speed: no `--kv-resident`, MTP named (`qwen4_mtp_mode: "on"`), 1 slot at 256K or 2 slots at 128K. |
 | [`docs/versions.md`](docs/versions.md) | 0.2.28-sycl vs 0.2.31–0.2.34-sycl: what changed, why the old config is much slower on the newer engine, measurements, and the config needed to get comparable speed on the newest release. |
+| `strata-qwen4-dflash` | Test launcher for the latest `0.2.42-sycl` image with Qwen4 DFlash2 drafting: separate volume `strata-data-dflash`, one-time drafter fetch, `STRATA_VERIFY_QDEDUP=0` workaround for the Linux B70 GPU fault, built-in timing check. |
+| [`docs/dflash2-0.2.42.md`](docs/dflash2-0.2.42.md) | The 324.3 tok/s figure explained (0.2.37 B70 Windows SYCL "32K TG Peak"), 0.2.42 DFlash2 setup and flags, the Linux B70 verify-window crash and the `STRATA_VERIFY_QDEDUP=0` workaround, measured numbers (142–240 decode tok/s, 4,146 prompt tok/s at 4K). |
 | `.gitignore` | Keeps model weights, binaries, logs and secrets out of git. |
 
 ## Quick start
@@ -217,6 +219,32 @@ Full release map, measurements, the required preset/run-config edits and caveats
 `configs/run-config-0.2.34-256k-1slot.json` and `configs/run-config-0.2.34-128k-2slots.json`.
 The current launcher is not version-aware: `VERSION=0.2.34-sycl` alone re-applies the old tuning
 (MTP auto, keeps `--kv-resident`), so use the examples/manual edits until it is.
+
+## Newer release: 0.2.42-sycl + DFlash2 (test launcher)
+
+The 324.3 tok/s figure is the Arc Pro B70 (32 GB, Windows SYCL) `UD-Q4_K_XL` "32K TG Peak" row
+from the Strata 0.2.37 release notes; the latest image at time of writing is `0.2.42-sycl`
+(engine 0.1.94, native Linux x86_64 Intel SYCL packages). 0.2.42 installs Qwen4 on Intel by
+itself and, with `DRAFTING=dflash2`, uses the DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
+0.79 GB fetched once by `strata drafting fetch`; engine flags `--draft dflash2 --draft-model …
+--draft-fallback none --mtp-draft-vocab … --spec 6 --draft-conf 0.35 --draft-tap block-input`).
+
+On this Linux B70 the default engine path crashes on the first verify window with DFlash2
+(`UR_RESULT_ERROR_DEVICE_LOST`, xe `Engine memory CAT error` / `Faulted Address 0x130000`); the
+fastest workaround is **`STRATA_VERIFY_QDEDUP=0`** (turns off the resident verify activation-dedup
+path, keeps the rest). Measured with it: 142–156 tok/s on prose, 198–211 on code, 230–240 on
+high-acceptance structured output, 4,146 tok/s reading a 4K prompt — faster than 0.2.28 MTP on
+prose/code/structured text, not 324 (the 0.2.42 notes' own B70 Qwen4+DFlash2 decode is
+244.9 tok/s). DFlash2 runs one request at a time; the test uses 128K context, vision off, its own
+volume `strata-data-dflash`.
+
+```sh
+~/bin/strata-qwen4-dflash              # start / restart the 0.2.42 DFlash2 test server (stops 0.2.28)
+BENCH=0 ~/bin/strata-qwen4-dflash      # skip the built-in timing requests
+~/bin/strata-qwen4                     # back to the 0.2.28 setup
+```
+
+Details, bug evidence and measurements: [docs/dflash2-0.2.42.md](docs/dflash2-0.2.42.md).
 
 ## Caveats
 
