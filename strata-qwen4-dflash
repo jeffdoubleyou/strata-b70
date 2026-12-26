@@ -7,9 +7,11 @@
 #     ~/bin/strata-qwen4 again stops this one and restarts 0.2.28
 #
 # Defaults: vision on, 2 parallel requests with MTP (+ --batch-mtp), 12 parked conversations
-# in RAM with persistent SSD spill. DFlash2 is still available with DRAFTING=dflash2 (one request
-# at a time; the engine refuses --batch with dflash2 on SYCL) and needs STRATA_VERIFY_QDEDUP=0 on
-# Linux B70 (see docs in the strata-b70 repo).
+# in RAM with persistent SSD spill, --stream-experts (no host expert arena) and
+# STRATA_PROMPT_ATTN_ESIMD=0 (the packed Qwen4 QSA / int8-DPAS ESIMD prompt attention path
+# faulted the B70 under concurrent long-prompt prefill). DFlash2 is still available with
+# DRAFTING=dflash2 (one request at a time; the engine refuses --batch with dflash2 on SYCL) and
+# needs STRATA_VERIFY_QDEDUP=0 on Linux B70 (see docs in the strata-b70 repo).
 set -euo pipefail
 
 PORT="${PORT:-8123}"
@@ -27,6 +29,8 @@ CONV_CACHE_MIB="${CONV_CACHE_MIB:-8192}"    # RAM budget for parked conversation
 CONV_SLOTS="${CONV_SLOTS:-12}"              # at most this many parked conversations
 CONV_PERSIST="${CONV_PERSIST:-on}"          # keep the SSD spill tier across restarts
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-}"        # optional SSD tier budget in MiB (empty: from disk free space)
+STREAM_EXPERTS="${STREAM_EXPERTS:-on}"      # official Intel xe setup: no host expert arena, read GGUF into the VRAM cache
+PROMPT_ATTN_ESIMD="${PROMPT_ATTN_ESIMD:-0}" # 0: disable the packed Qwen4 QSA / int8-DPAS ESIMD prompt attention path (GPU fault workaround)
 PRESET="${PRESET:-docker-qwen4}"
 NETWORK="${NETWORK:-strata-lan}"
 VOLUME="${VOLUME:-strata-data-dflash}"
@@ -79,6 +83,10 @@ else
   SETTINGS="conversation-cache-mib=0 conversation-cache-slots=0 conversation-spill-persist=off"
   cache_word="off"
 fi
+case "$(printf '%s' "$STREAM_EXPERTS" | tr 'A-Z' 'a-z')" in
+  on|1|yes|true) SETTINGS="$SETTINGS stream-experts=on" ;;
+  *) SETTINGS="$SETTINGS stream-experts=off" ;;
+esac
 [ -n "${STRATA_SET:-}" ] && SETTINGS="$SETTINGS $STRATA_SET"
 
 say "Pulling $IMAGE ..."
@@ -129,6 +137,9 @@ start_container() {   # start_container NETWORK
     # xe/Level Zero: bind the GPU's system-memory buffers back before a queue runs instead of
     # faulting them in mid-kernel when Linux swaps/evicts under memory pressure (issue #2157).
     -e NEOReadDebugKeys=1 -e EnableRecoverablePageFaults=0
+    # Packed Qwen4 QSA / int8-DPAS ESIMD prompt attention faulted the B70 during concurrent
+    # long-prompt prefill; the older XMX/percell prompt attention path is stable.
+    -e STRATA_PROMPT_ATTN_ESIMD="$PROMPT_ATTN_ESIMD"
   )
   [ -n "$SETTINGS" ] && args+=(-e STRATA_SET="$SETTINGS")
   if [ "$DRAFTING" = "mtp" ] && [ "${PARALLEL:-1}" -gt 1 ]; then
@@ -214,7 +225,7 @@ say ""
 say "  API      http://127.0.0.1:${PORT}/v1   (Anthropic: http://127.0.0.1:${PORT})"
 say "  Key      $API_KEY   (show it: docker exec strata strata launch --show-key --preset $PRESET)"
 say "  Model    qwen4-35b-a3b-ud-q4_k_xl"
-say "  Modes    vision $VISION, $PARALLEL parallel slot(s), $drafter_word, conversation cache $cache_word"
+say "  Modes    vision $VISION, $PARALLEL parallel slot(s), $drafter_word, conversation cache $cache_word, stream-experts $STREAM_EXPERTS, prompt-attn-esimd $PROMPT_ATTN_ESIMD"
 say "  DFlash2  DRAFTING=dflash2 $0   (faster single request, forces PARALLEL=1)"
 say "  Back to 0.2.28: ~/bin/strata-qwen4   (stops this container, starts the 0.2.28 volume)"
 say "  Monitor  docker exec -it strata strata monitor"

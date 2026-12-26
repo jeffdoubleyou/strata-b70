@@ -254,12 +254,14 @@ xe `Engine memory CAT error` / `Faulted Address 0x130000`); the fastest workarou
 on prose, 198–211 on code, 230–240 on high-acceptance structured output, 4,146 tok/s reading a 4K
 prompt — not 324 (the 0.2.42 notes' own B70 Qwen4+DFlash2 decode is 244.9 tok/s).
 
-A second, longer-standing crash also hit this machine during agent workloads (long ~11K-token
-prompts every minute): the GPU faulted on mapped host buffers that Linux had swapped out under
-RAM pressure (`UR_RESULT_ERROR_DEVICE_LOST` in prefill, dmesg `Faulted Address: 0x0000d...` and a
-new Xe coredump). The launcher now sets the upstream issue #2157 workaround
-**`NEOReadDebugKeys=1`** and **`EnableRecoverablePageFaults=0`** so Level Zero rebinds evicted
-buffers before the queue runs. Details and evidence are in
+A second, longer-standing crash also hit this machine during agent workloads (concurrent
+~11K-token prompts every minute): the GPU faulted in prefill (`UR_RESULT_ERROR_DEVICE_LOST`,
+dmesg `Faulted Address: 0x0000d...`, new Xe coredump). The Level Zero keys
+`NEOReadDebugKeys=1` / `EnableRecoverablePageFaults=0` and `--stream-experts` reduced memory
+pressure (RSS 21 GiB -> 2.7 GiB) but did not stop the fault. The fix that held under a 36-prompt
+stress test plus live agent traffic is **`STRATA_PROMPT_ATTN_ESIMD=0`** (disables the packed
+Qwen4 QSA / int8-DPAS ESIMD prompt attention path). Both `--stream-experts` and
+`STRATA_PROMPT_ATTN_ESIMD=0` are now launcher defaults. Evidence, logs and measurements are in
 [docs/0.2.42-vision-parallel.md](docs/0.2.42-vision-parallel.md).
 
 ```sh
