@@ -1,14 +1,15 @@
 #!/bin/bash
-# TEST launcher: Strata 0.2.42-sycl + Qwen4-35B-A3B (UD-Q4_K_XL) + DFlash2 on Intel Arc Pro B70.
+# TEST launcher: Strata 0.2.42-sycl + Qwen4-35B-A3B (UD-Q4_K_XL) on Intel Arc Pro B70.
 #
-# This is a separate test path from ~/bin/strata-qwen4 (0.2.28-sycl):
+# This is a separate path from ~/bin/strata-qwen4 (0.2.28-sycl):
 #   - its own Docker volume (default: strata-data-dflash), so the working 0.2.28 volume is untouched
 #   - container name "strata" and port 8123: it stops the 0.2.28 container while testing; running
 #     ~/bin/strata-qwen4 again stops this one and restarts 0.2.28
 #
-# On this Linux B70, engine 0.1.94's resident Qwen4 verify path crashes with DFlash2
-# (UR_RESULT_ERROR_DEVICE_LOST at the first verify window). STRATA_VERIFY_QDEDUP=0 avoids that
-# fault (see docs/versions.md in the strata-b70 repo). DFlash2 also needs one request at a time.
+# Defaults: vision on, 2 parallel requests with MTP (+ --batch-mtp), 12 parked conversations
+# in RAM with persistent SSD spill. DFlash2 is still available with DRAFTING=dflash2 (one request
+# at a time; the engine refuses --batch with dflash2 on SYCL) and needs STRATA_VERIFY_QDEDUP=0 on
+# Linux B70 (see docs in the strata-b70 repo).
 set -euo pipefail
 
 PORT="${PORT:-8123}"
@@ -18,7 +19,14 @@ MODEL="UD-Q4_K_XL"
 API_KEY="${API_KEY:-test}"
 KV="${KV:-int8}"
 CONTEXT="${CONTEXT:-128k}"
-VISION="${VISION:-off}"                 # off in the speed test; set VISION=on for pictures
+VISION="${VISION:-on}"                  # off | on | cpu | gpu
+PARALLEL="${PARALLEL:-2}"               # requests answered at once (2..8; dflash2 forces 1)
+DRAFTING="${DRAFTING:-mtp}"             # mtp | dflash2 | off
+STRATA_BATCH_MTP="${STRATA_BATCH_MTP:-1}"   # one MTP proposal per batch slot when PARALLEL > 1
+CONV_CACHE_MIB="${CONV_CACHE_MIB:-8192}"    # RAM budget for parked conversations; 0 turns conversation parking off
+CONV_SLOTS="${CONV_SLOTS:-12}"              # at most this many parked conversations
+CONV_PERSIST="${CONV_PERSIST:-on}"          # keep the SSD spill tier across restarts
+CONV_SPILL_MIB="${CONV_SPILL_MIB:-}"        # optional SSD tier budget in MiB (empty: from disk free space)
 PRESET="${PRESET:-docker-qwen4}"
 NETWORK="${NETWORK:-strata-lan}"
 VOLUME="${VOLUME:-strata-data-dflash}"
@@ -45,6 +53,34 @@ for f in "$TRUNK" "$SHARD2" "$MMPROJ" "$PROFILE"; do
   [ -f "$MODEL_DIR/$f" ] || die "$MODEL_DIR/$f is missing (run ~/bin/strata-qwen4 once to prepare the model files)"
 done
 
+case "$DRAFTING" in
+  dflash2)
+    if [ "$PARALLEL" != "1" ]; then
+      say "Note: DFlash2 in 0.2.42-sycl is one request at a time; forcing PARALLEL=1."
+      PARALLEL=1
+    fi
+    ;;
+  mtp|off) ;;
+  *) die "DRAFTING=$DRAFTING is not one of mtp, dflash2, off" ;;
+esac
+
+# Advanced engine settings passed to `strata launch --set`:
+#   conversation parking + persistent SSD spill tier (multiple conversation histories).
+# The keys are always passed (even when off) so a saved preset does not keep an earlier value.
+SETTINGS=""
+if [ "$CONV_CACHE_MIB" != "0" ]; then
+  SETTINGS="conversation-cache-mib=$CONV_CACHE_MIB conversation-cache-slots=$CONV_SLOTS"
+  case "$(printf '%s' "$CONV_PERSIST" | tr 'A-Z' 'a-z')" in
+    on|1|yes|true) SETTINGS="$SETTINGS conversation-spill-persist=on"; cache_word="on (persistent SSD spill)" ;;
+    *) SETTINGS="$SETTINGS conversation-spill-persist=off"; cache_word="on (RAM only)" ;;
+  esac
+  [ -n "$CONV_SPILL_MIB" ] && SETTINGS="$SETTINGS conversation-spill-mib=$CONV_SPILL_MIB"
+else
+  SETTINGS="conversation-cache-mib=0 conversation-cache-slots=0 conversation-spill-persist=off"
+  cache_word="off"
+fi
+[ -n "${STRATA_SET:-}" ] && SETTINGS="$SETTINGS $STRATA_SET"
+
 say "Pulling $IMAGE ..."
 docker pull "$IMAGE" >/dev/null
 
@@ -55,14 +91,14 @@ if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
 fi
 
 say "Stopping old servers (the 0.2.28 container, if running, is only stopped: its volume stays)..."
-for c in strata llama-server; do
+for c in strata llama-server xe-serve; do
   docker stop "$c" >/dev/null 2>&1 || true
   docker rm "$c" >/dev/null 2>&1 || true
 done
 
 in_volume() { docker run --rm -v "$VOLUME:/data" alpine sh -c "$1"; }
 
-# ---- prepare the test volume (prepared pack/tokenizer from the 0.2.28 volume; DFlash2 pack from HF)
+# ---- prepare the test volume (prepared pack/tokenizer from the 0.2.28 volume; drafter packs from HF)
 if ! in_volume "[ -f $PACK/tokenizer/vocab.json ] && [ -f $PACK/native_experts.txt ]"; then
   say "Copying the prepared pack/tokenizer from volume $PROD_VOLUME ..."
   if ! docker run --rm -v "$PROD_VOLUME:/src:ro" -v "$VOLUME:/dst" alpine sh -c \
@@ -71,7 +107,7 @@ if ! in_volume "[ -f $PACK/tokenizer/vocab.json ] && [ -f $PACK/native_experts.t
   fi
 fi
 
-if ! in_volume "[ -f $DF2_PACK ]"; then
+if [ "$DRAFTING" = "dflash2" ] && ! in_volume "[ -f $DF2_PACK ]"; then
   say "Fetching the Qwen4 DFlash2 drafter (0.79 GB download from Hugging Face, packed to 0.41 GB; needs internet)..."
   docker run --rm --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" -v "$VOLUME:/data" \
     --entrypoint /opt/strata/terminal/bin/strata "$IMAGE" \
@@ -81,15 +117,21 @@ fi
 
 start_container() {   # start_container NETWORK
   local net="$1"
-  docker run -d --name strata --network "$net" \
-    --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" \
-    -p "0.0.0.0:${PORT}:8080" --ulimit memlock=-1:-1 --shm-size "$SHM_SIZE" \
-    --stop-timeout 120 -v "$VOLUME:/data" -v "$MODEL_DIR:/models" \
-    -e FAMILY="$FAMILY" -e MODEL="$MODEL" -e MODEL_PATH=/models \
-    -e API_KEY="$API_KEY" -e CONTEXT="$CONTEXT" -e KV="$KV" -e VISION="$VISION" \
-    -e PRESET="$PRESET" -e TUNE=skip -e PARALLEL=1 -e DRAFTING=dflash2 \
-    -e STRATA_VERIFY_QDEDUP=0 \
-    "$IMAGE" >/dev/null
+  local args=(
+    -d --name strata --network "$net"
+    --device /dev/dri --group-add "$(getent group render | cut -d: -f3)"
+    -p "0.0.0.0:${PORT}:8080" --ulimit memlock=-1:-1 --shm-size "$SHM_SIZE"
+    --stop-timeout 120 -v "$VOLUME:/data" -v "$MODEL_DIR:/models"
+    -e FAMILY="$FAMILY" -e MODEL="$MODEL" -e MODEL_PATH=/models
+    -e API_KEY="$API_KEY" -e CONTEXT="$CONTEXT" -e KV="$KV" -e VISION="$VISION"
+    -e PRESET="$PRESET" -e TUNE=skip -e PARALLEL="$PARALLEL" -e DRAFTING="$DRAFTING"
+    -e STRATA_VERIFY_QDEDUP=0
+  )
+  [ -n "$SETTINGS" ] && args+=(-e STRATA_SET="$SETTINGS")
+  if [ "$DRAFTING" = "mtp" ] && [ "${PARALLEL:-1}" -gt 1 ]; then
+    args+=(-e STRATA_BATCH_MTP="$STRATA_BATCH_MTP")
+  fi
+  docker run "${args[@]}" "$IMAGE" >/dev/null
 }
 
 wait_serving() {   # wait_serving SECONDS
@@ -102,10 +144,14 @@ wait_serving() {   # wait_serving SECONDS
   return 1
 }
 
-# First run of a fresh test volume: let the 0.2.42 installer prepare its config on the default bridge
-# (internet if it needs anything). Later starts use $NETWORK (no outbound internet).
-if ! in_volume "[ -f $INSTALL_CFG ]"; then
-  say "First start in $VOLUME: letting Strata 0.2.42 set up the model (a few minutes; internet available for this step)..."
+# First run of a fresh test volume, or missing MTP sidecar: let the 0.2.42 installer prepare its
+# config/fetch the drafter on the default bridge (internet if it needs anything). Later starts use
+# $NETWORK (no outbound internet).
+need_internet=0
+if ! in_volume "[ -f $INSTALL_CFG ]"; then need_internet=1; fi
+if [ "$DRAFTING" = "mtp" ] && [ ! -f "$MODEL_DIR/mtp-rt/dense.bin" ]; then need_internet=1; fi
+if [ "$need_internet" = "1" ]; then
+  say "First start / drafter download in $VOLUME: allowing internet for this step (a few minutes)..."
   start_container bridge
   if ! wait_serving 360; then
     echo "Container stopped or never became ready:" >&2
@@ -116,7 +162,12 @@ if ! in_volume "[ -f $INSTALL_CFG ]"; then
   docker stop strata >/dev/null; docker rm strata >/dev/null
 fi
 
-say "Starting Strata $VERSION (Qwen4-35B-A3B + DFlash2, context $CONTEXT, DFl2 only, one request)..."
+case "$DRAFTING" in
+  dflash2) drafter_word="DFlash2 only, one request" ;;
+  mtp)     drafter_word="MTP${STRATA_BATCH_MTP:+/batch-mtp}" ;;
+  *)       drafter_word="no drafter" ;;
+esac
+say "Starting Strata $VERSION (Qwen4-35B-A3B, context $CONTEXT, vision $VISION, $PARALLEL parallel request(s), $drafter_word)..."
 start_container "$NETWORK"
 if ! wait_serving 300; then
   echo "Container stopped or never became ready:" >&2
@@ -126,9 +177,12 @@ if ! wait_serving 300; then
 fi
 say "Strata is up."
 
-# Confirm DFlash2 actually started and show the engine's flags.
-in_volume "grep -a 'DFlash2 drafter on' /data/state/strata/launch/${PRESET}.engine.log | tail -1" || true
+# Show what actually started and the engine's flags.
+if [ "$DRAFTING" = "dflash2" ]; then
+  in_volume "grep -a 'DFlash2 drafter on' /data/state/strata/launch/${PRESET}.engine.log | tail -1" || true
+fi
 in_volume "grep -a 'engine started:' /data/state/strata/launch/${PRESET}.engine.log | tail -1" | sed 's/.*strata --serve/strata --serve/' || true
+in_volume "grep -a 'conversation cache: SSD tier\\|batch windows of up to\\|draft layer loaded' /data/state/strata/launch/${PRESET}.engine.log | tail -3" || true
 curl -sS -H "Authorization: Bearer ${API_KEY}" "http://127.0.0.1:${PORT}/health" || true
 echo
 
@@ -157,6 +211,8 @@ say ""
 say "  API      http://127.0.0.1:${PORT}/v1   (Anthropic: http://127.0.0.1:${PORT})"
 say "  Key      $API_KEY   (show it: docker exec strata strata launch --show-key --preset $PRESET)"
 say "  Model    qwen4-35b-a3b-ud-q4_k_xl"
+say "  Modes    vision $VISION, $PARALLEL parallel slot(s), $drafter_word, conversation cache $cache_word"
+say "  DFlash2  DRAFTING=dflash2 $0   (faster single request, forces PARALLEL=1)"
 say "  Back to 0.2.28: ~/bin/strata-qwen4   (stops this container, starts the 0.2.28 volume)"
 say "  Monitor  docker exec -it strata strata monitor"
 if [ -t 0 ] && [ -t 1 ] && [ "${MONITOR:-1}" = "1" ]; then

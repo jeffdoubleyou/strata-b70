@@ -138,22 +138,28 @@ claim (1,754/1,754 tests) — we did not rerun the golden suite here.
 - image `ghcr.io/niko1221/strata:0.2.42-sycl`, container `strata`, port `8123`, key `test`
 - its own Docker volume `strata-data-dflash` (the 0.2.28 volume `strata-data` is not touched);
   it copies the prepared pack/tokenizer from `strata-data` on first use, fetches the DFlash2
-  drafter once (needs internet for that one-off container), and starts the server on `strata-lan`
-  (no outbound internet) with `DRAFTING=dflash2`, `CONTEXT=128k`, `KV=int8`, `VISION=off`,
-  `PARALLEL=1`, `STRATA_VERIFY_QDEDUP=0`.
+  drafter once when DFlash2 is selected (needs internet for that one-off container), and starts
+  the server on `strata-lan` (no outbound internet).
+- since 2026-12-26 the default is **vision on, 2 parallel requests with MTP + `STRATA_BATCH_MTP=1`,
+  conversation cache 12 slots / 8192 MiB / persistent SSD spill** (see
+  [0.2.42-vision-parallel.md](0.2.42-vision-parallel.md)). **DFlash2 is opt-in:**
+  `DRAFTING=dflash2` forces `PARALLEL=1` and uses the DFlash2 settings above
+  (`CONTEXT=128k`, `KV=int8`, `STRATA_VERIFY_QDEDUP=0`); vision stays on.
 - first start of an empty volume runs a bootstrap on the default bridge so the 0.2.42 installer can
   prepare the config; later starts need no internet.
-- prints the engine's DFlash2 line, the effective flags, `/health`, and (unless `BENCH=0`) four
-  short decode-timing requests.
+- prints the drafter line, effective flags, `/health`, and (unless `BENCH=0`) four short
+  decode-timing requests.
 
 ```sh
-~/bin/strata-qwen4-dflash              # start / restart the 0.2.42 DFlash2 test server
-VISION=on ~/bin/strata-qwen4-dflash    # pictures (CPU reader) instead of off
-BENCH=0 ~/bin/strata-qwen4-dflash      # skip the timing requests
-CONTEXT=64k ~/bin/strata-qwen4-dflash  # other context
-~/bin/strata-qwen4                     # back to 0.2.28 (stops this container, starts strata-data)
+~/bin/strata-qwen4-dflash                       # 0.2.42 default: vision + 2 parallel (MTP) + cache
+DRAFTING=dflash2 ~/bin/strata-qwen4-dflash      # start / restart the 0.2.42 DFlash2 solo server
+VISION=off DRAFTING=dflash2 ~/bin/strata-qwen4-dflash   # DFlash2 text-only as measured above
+BENCH=0 ~/bin/strata-qwen4-dflash               # skip the timing requests
+CONTEXT=64k ~/bin/strata-qwen4-dflash           # other context
+~/bin/strata-qwen4                              # back to 0.2.28 (stops this container, starts strata-data)
 ```
 
-Not covered in this test: pictures (`VISION=on` not exercised on 0.2.42), conversation-cache
-slots 12 (0.2.42 installer writes none, so the engine default 4 applies), parallel requests
-(DFlash2 refuses `--batch`), 256K context (128K tested), other quant builds.
+Covered by the 2026-12-26 tests (in [0.2.42-vision-parallel.md](0.2.42-vision-parallel.md)):
+pictures on 0.2.42, parallel requests with MTP, conversation cache 12 slots and persistent SSD
+spill. Not covered: 256K context on 0.2.42, other quant builds, DFlash2 combined with anything
+that batches (the SYCL engine refuses `--batch` with DFlash2).

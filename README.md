@@ -28,8 +28,10 @@ older release whose image had no `q4_lite` (Qwen4) SYCL engine.
 | `configs/launch-preset.json` | The launcher preset (`docker-qwen4`) saved in the volume. The `api_key` there is the placeholder `test`; change it if you want a real key. |
 | `configs/run-config-0.2.34-256k-1slot.json`, `configs/run-config-0.2.34-128k-2slots.json` | Example run configs for `0.2.34-sycl` that give comparable (slightly slower) speed: no `--kv-resident`, MTP named (`qwen4_mtp_mode: "on"`), 1 slot at 256K or 2 slots at 128K. |
 | [`docs/versions.md`](docs/versions.md) | 0.2.28-sycl vs 0.2.31–0.2.34-sycl: what changed, why the old config is much slower on the newer engine, measurements, and the config needed to get comparable speed on the newest release. |
-| `strata-qwen4-dflash` | Test launcher for the latest `0.2.42-sycl` image with Qwen4 DFlash2 drafting: separate volume `strata-data-dflash`, one-time drafter fetch, `STRATA_VERIFY_QDEDUP=0` workaround for the Linux B70 GPU fault, built-in timing check. |
+| `strata-qwen4-dflash` | Test launcher for the latest `0.2.42-sycl` image: separate volume `strata-data-dflash`; defaults to **vision on, 2 parallel requests (MTP + batch-mtp), 12 parked conversations with persistent SSD spill**, built-in timing check. `DRAFTING=dflash2` gives the fast single-request DFlash2 mode. |
+| `configs/run-config-0.2.42-128k-2slots.json`, `configs/launch-preset-0.2.42.json` | Saved run config and preset of the 0.2.42-sycl default setup (128K, vision, 2 slots, MTP, conversation cache 12 slots / 8192 MiB / persistent spill). |
 | [`docs/dflash2-0.2.42.md`](docs/dflash2-0.2.42.md) | The 324.3 tok/s figure explained (0.2.37 B70 Windows SYCL "32K TG Peak"), 0.2.42 DFlash2 setup and flags, the Linux B70 verify-window crash and the `STRATA_VERIFY_QDEDUP=0` workaround, measured numbers (142–240 decode tok/s, 4,146 prompt tok/s at 4K). |
+| [`docs/0.2.42-vision-parallel.md`](docs/0.2.42-vision-parallel.md) | 0.2.42-sycl with vision, 2 parallel requests (MTP + `STRATA_BATCH_MTP=1` instead of DFlash2, which cannot batch on SYCL), conversation cache 12 slots / 8 GiB + persistent SSD spill, measurements, and what Strata does and does not store for conversation history. |
 | `.gitignore` | Keeps model weights, binaries, logs and secrets out of git. |
 
 ## Quick start
@@ -220,31 +222,49 @@ Full release map, measurements, the required preset/run-config edits and caveats
 The current launcher is not version-aware: `VERSION=0.2.34-sycl` alone re-applies the old tuning
 (MTP auto, keeps `--kv-resident`), so use the examples/manual edits until it is.
 
-## Newer release: 0.2.42-sycl + DFlash2 (test launcher)
+## Newer release: 0.2.42-sycl (test launcher)
 
 The 324.3 tok/s figure is the Arc Pro B70 (32 GB, Windows SYCL) `UD-Q4_K_XL` "32K TG Peak" row
 from the Strata 0.2.37 release notes; the latest image at time of writing is `0.2.42-sycl`
 (engine 0.1.94, native Linux x86_64 Intel SYCL packages). 0.2.42 installs Qwen4 on Intel by
-itself and, with `DRAFTING=dflash2`, uses the DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
-0.79 GB fetched once by `strata drafting fetch`; engine flags `--draft dflash2 --draft-model …
---draft-fallback none --mtp-draft-vocab … --spec 6 --draft-conf 0.35 --draft-tap block-input`).
+itself. Its own volume `strata-data-dflash` and container `strata` are separate from the 0.2.28
+setup.
 
-On this Linux B70 the default engine path crashes on the first verify window with DFlash2
-(`UR_RESULT_ERROR_DEVICE_LOST`, xe `Engine memory CAT error` / `Faulted Address 0x130000`); the
-fastest workaround is **`STRATA_VERIFY_QDEDUP=0`** (turns off the resident verify activation-dedup
-path, keeps the rest). Measured with it: 142–156 tok/s on prose, 198–211 on code, 230–240 on
-high-acceptance structured output, 4,146 tok/s reading a 4K prompt — faster than 0.2.28 MTP on
-prose/code/structured text, not 324 (the 0.2.42 notes' own B70 Qwen4+DFlash2 decode is
-244.9 tok/s). DFlash2 runs one request at a time; the test uses 128K context, vision off, its own
-volume `strata-data-dflash`.
+`strata-qwen4-dflash` now defaults to **vision on, 2 parallel requests (MTP + `STRATA_BATCH_MTP=1`),
+12 parked conversations in an 8 GiB RAM cache with persistent SSD spill**. MTP is fetched once on
+first start (~882 MiB in `$MODEL_DIR/mtp-rt`), and the conversation cache must be enabled
+explicitly on this engine (the installer writes no cache flags; engine 0.1.94 starts with parking
+off). DFlash2 cannot batch on SYCL (`--draft dflash2` + `--batch` is refused), so DFlash2 is now
+the opt-in single-request fast mode (`DRAFTING=dflash2` forces `PARALLEL=1`).
+
+Measured on this Linux B70 (128K, vision on): MTP solo 132–136 tok/s; two concurrent requests with
+`--batch 2` + `STRATA_BATCH_MTP=1` finish in 2.57 s wall (~79 and 66 tok/s each) versus 3.17 s
+without slot drafts; a 14K-token prompt in one slot alongside a short request reads at 3,752 tok/s
+without the 0.2.28 long-prompt stall. Two concurrent picture requests finished in 1.95 s (green
+square "Green" in 1.08 s, dashboard screenshot described in 1.94 s). The conversation cache
+restored 1,890 tokens from RAM in 27 ms, spilled 3 of 14 evicted chats to disk, adopted them
+again after restart, and restored 1,359 tokens from SSD in 169 ms.
+
+DFlash2 single-request mode still uses `RadixArk/Qwen4-35B-A3B-Dflash2` (0.79 GB fetched once by
+`strata drafting fetch`; flags `--draft dflash2 --draft-model … --draft-fallback none
+--mtp-draft-vocab … --spec 6 --draft-conf 0.35 --draft-tap block-input`). On this Linux B70 the
+default engine path crashes on the first verify window with DFlash2 (`UR_RESULT_ERROR_DEVICE_LOST`,
+xe `Engine memory CAT error` / `Faulted Address 0x130000`); the fastest workaround is
+**`STRATA_VERIFY_QDEDUP=0`** (kept in the launcher for every mode). Measured with it: 142–156 tok/s
+on prose, 198–211 on code, 230–240 on high-acceptance structured output, 4,146 tok/s reading a 4K
+prompt — not 324 (the 0.2.42 notes' own B70 Qwen4+DFlash2 decode is 244.9 tok/s).
 
 ```sh
-~/bin/strata-qwen4-dflash              # start / restart the 0.2.42 DFlash2 test server (stops 0.2.28)
-BENCH=0 ~/bin/strata-qwen4-dflash      # skip the built-in timing requests
-~/bin/strata-qwen4                     # back to the 0.2.28 setup
+~/bin/strata-qwen4-dflash                       # 0.2.42: vision + 2 parallel (MTP) + 12-history cache/spill
+DRAFTING=dflash2 ~/bin/strata-qwen4-dflash      # 0.2.42 DFlash2 solo mode (PARALLEL=1, vision on)
+BENCH=0 ~/bin/strata-qwen4-dflash               # skip the built-in timing requests
+CONV_CACHE_MIB=0 ~/bin/strata-qwen4-dflash      # turn conversation parking off
+~/bin/strata-qwen4                              # back to the 0.2.28 setup
 ```
 
-Details, bug evidence and measurements: [docs/dflash2-0.2.42.md](docs/dflash2-0.2.42.md).
+Details, measurements and the conversation-history notes:
+[vision/parallel/cache](docs/0.2.42-vision-parallel.md) and
+[DFlash2 and the Linux B70 bug](docs/dflash2-0.2.42.md).
 
 ## Caveats
 
