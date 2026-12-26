@@ -126,6 +126,9 @@ start_container() {   # start_container NETWORK
     -e API_KEY="$API_KEY" -e CONTEXT="$CONTEXT" -e KV="$KV" -e VISION="$VISION"
     -e PRESET="$PRESET" -e TUNE=skip -e PARALLEL="$PARALLEL" -e DRAFTING="$DRAFTING"
     -e STRATA_VERIFY_QDEDUP=0
+    # xe/Level Zero: bind the GPU's system-memory buffers back before a queue runs instead of
+    # faulting them in mid-kernel when Linux swaps/evicts under memory pressure (issue #2157).
+    -e NEOReadDebugKeys=1 -e EnableRecoverablePageFaults=0
   )
   [ -n "$SETTINGS" ] && args+=(-e STRATA_SET="$SETTINGS")
   if [ "$DRAFTING" = "mtp" ] && [ "${PARALLEL:-1}" -gt 1 ]; then

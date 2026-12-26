@@ -254,6 +254,14 @@ xe `Engine memory CAT error` / `Faulted Address 0x130000`); the fastest workarou
 on prose, 198–211 on code, 230–240 on high-acceptance structured output, 4,146 tok/s reading a 4K
 prompt — not 324 (the 0.2.42 notes' own B70 Qwen4+DFlash2 decode is 244.9 tok/s).
 
+A second, longer-standing crash also hit this machine during agent workloads (long ~11K-token
+prompts every minute): the GPU faulted on mapped host buffers that Linux had swapped out under
+RAM pressure (`UR_RESULT_ERROR_DEVICE_LOST` in prefill, dmesg `Faulted Address: 0x0000d...` and a
+new Xe coredump). The launcher now sets the upstream issue #2157 workaround
+**`NEOReadDebugKeys=1`** and **`EnableRecoverablePageFaults=0`** so Level Zero rebinds evicted
+buffers before the queue runs. Details and evidence are in
+[docs/0.2.42-vision-parallel.md](docs/0.2.42-vision-parallel.md).
+
 ```sh
 ~/bin/strata-qwen4-dflash                       # 0.2.42: vision + 2 parallel (MTP) + 12-history cache/spill
 DRAFTING=dflash2 ~/bin/strata-qwen4-dflash      # 0.2.42 DFlash2 solo mode (PARALLEL=1, vision on)

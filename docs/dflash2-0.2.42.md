@@ -147,6 +147,9 @@ claim (1,754/1,754 tests) — we did not rerun the golden suite here.
   (`CONTEXT=128k`, `KV=int8`, `STRATA_VERIFY_QDEDUP=0`); vision stays on.
 - first start of an empty volume runs a bootstrap on the default bridge so the 0.2.42 installer can
   prepare the config; later starts need no internet.
+- the engine environment also carries `NEOReadDebugKeys=1` and `EnableRecoverablePageFaults=0`
+  (the issue #2157 swap/GPU-page-fault device-loss workaround; see
+  [0.2.42-vision-parallel.md](0.2.42-vision-parallel.md)).
 - prints the drafter line, effective flags, `/health`, and (unless `BENCH=0`) four short
   decode-timing requests.
 
