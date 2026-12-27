@@ -255,14 +255,16 @@ on prose, 198–211 on code, 230–240 on high-acceptance structured output, 4,1
 prompt — not 324 (the 0.2.42 notes' own B70 Qwen4+DFlash2 decode is 244.9 tok/s).
 
 A second, longer-standing crash also hit this machine during agent workloads (concurrent
-~11K-token prompts every minute): the GPU faulted in prefill (`UR_RESULT_ERROR_DEVICE_LOST`,
+~11K–12.5K-token prompts every minute): the GPU faulted in prefill (`UR_RESULT_ERROR_DEVICE_LOST`,
 dmesg `Faulted Address: 0x0000d...`, new Xe coredump). The Level Zero keys
 `NEOReadDebugKeys=1` / `EnableRecoverablePageFaults=0` and `--stream-experts` reduced memory
-pressure (RSS 21 GiB -> 2.7 GiB) but did not stop the fault. The fix that held under a 36-prompt
-stress test plus live agent traffic is **`STRATA_PROMPT_ATTN_ESIMD=0`** (disables the packed
-Qwen4 QSA / int8-DPAS ESIMD prompt attention path). Both `--stream-experts` and
-`STRATA_PROMPT_ATTN_ESIMD=0` are now launcher defaults. Evidence, logs and measurements are in
-[docs/0.2.42-vision-parallel.md](docs/0.2.42-vision-parallel.md).
+pressure (RSS 21 GiB -> 2.7 GiB) but did not stop the fault. `STRATA_PROMPT_ATTN_ESIMD=0`
+(disables the packed Qwen4 QSA / int8-DPAS ESIMD prompt attention path) still crashed under live
+traffic. Adding **`STRATA_BMG_GGUF_DEV_I8=0`** (disables the new BMG device-grouped INT8 XMX GGUF
+prompt-expert kernel) passed 60 cold long prompts including 16 at ~58.5K tokens in concurrent
+pairs, plus live traffic: 129 requests, no new fault or coredump. `--stream-experts`,
+`STRATA_PROMPT_ATTN_ESIMD=0` and `STRATA_BMG_GGUF_DEV_I8=0` are now launcher defaults. Evidence,
+logs and measurements are in [docs/0.2.42-vision-parallel.md](docs/0.2.42-vision-parallel.md).
 
 ```sh
 ~/bin/strata-qwen4-dflash                       # 0.2.42: vision + 2 parallel (MTP) + 12-history cache/spill

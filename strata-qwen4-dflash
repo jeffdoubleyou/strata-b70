@@ -7,9 +7,10 @@
 #     ~/bin/strata-qwen4 again stops this one and restarts 0.2.28
 #
 # Defaults: vision on, 2 parallel requests with MTP (+ --batch-mtp), 12 parked conversations
-# in RAM with persistent SSD spill, --stream-experts (no host expert arena) and
-# STRATA_PROMPT_ATTN_ESIMD=0 (the packed Qwen4 QSA / int8-DPAS ESIMD prompt attention path
-# faulted the B70 under concurrent long-prompt prefill). DFlash2 is still available with
+# in RAM with persistent SSD spill, --stream-experts (no host expert arena),
+# STRATA_PROMPT_ATTN_ESIMD=0 (disables packed Qwen4 QSA / int8-DPAS ESIMD prompt attention) and
+# STRATA_BMG_GGUF_DEV_I8=0 (disables the BMG device-grouped INT8 XMX GGUF prompt-expert kernel):
+# both new prefill paths faulted the B70 under concurrent long-prompt prefill. DFlash2 is still available with
 # DRAFTING=dflash2 (one request at a time; the engine refuses --batch with dflash2 on SYCL) and
 # needs STRATA_VERIFY_QDEDUP=0 on Linux B70 (see docs in the strata-b70 repo).
 set -euo pipefail
@@ -31,6 +32,7 @@ CONV_PERSIST="${CONV_PERSIST:-on}"          # keep the SSD spill tier across res
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-}"        # optional SSD tier budget in MiB (empty: from disk free space)
 STREAM_EXPERTS="${STREAM_EXPERTS:-on}"      # official Intel xe setup: no host expert arena, read GGUF into the VRAM cache
 PROMPT_ATTN_ESIMD="${PROMPT_ATTN_ESIMD:-0}" # 0: disable the packed Qwen4 QSA / int8-DPAS ESIMD prompt attention path (GPU fault workaround)
+BMG_GGUF_DEV_I8="${BMG_GGUF_DEV_I8:-0}"     # 0: disable the BMG device-grouped INT8 XMX GGUF prompt-expert kernel (GPU fault workaround)
 PRESET="${PRESET:-docker-qwen4}"
 NETWORK="${NETWORK:-strata-lan}"
 VOLUME="${VOLUME:-strata-data-dflash}"
@@ -140,6 +142,9 @@ start_container() {   # start_container NETWORK
     # Packed Qwen4 QSA / int8-DPAS ESIMD prompt attention faulted the B70 during concurrent
     # long-prompt prefill; the older XMX/percell prompt attention path is stable.
     -e STRATA_PROMPT_ATTN_ESIMD="$PROMPT_ATTN_ESIMD"
+    # The BMG device-grouped INT8 XMX GGUF prompt-expert kernel also faulted the B70 in prefill
+    # after some long prompts; disabling it keeps the stable prompt-expert path.
+    -e STRATA_BMG_GGUF_DEV_I8="$BMG_GGUF_DEV_I8"
   )
   [ -n "$SETTINGS" ] && args+=(-e STRATA_SET="$SETTINGS")
   if [ "$DRAFTING" = "mtp" ] && [ "${PARALLEL:-1}" -gt 1 ]; then
@@ -225,7 +230,7 @@ say ""
 say "  API      http://127.0.0.1:${PORT}/v1   (Anthropic: http://127.0.0.1:${PORT})"
 say "  Key      $API_KEY   (show it: docker exec strata strata launch --show-key --preset $PRESET)"
 say "  Model    qwen4-35b-a3b-ud-q4_k_xl"
-say "  Modes    vision $VISION, $PARALLEL parallel slot(s), $drafter_word, conversation cache $cache_word, stream-experts $STREAM_EXPERTS, prompt-attn-esimd $PROMPT_ATTN_ESIMD"
+say "  Modes    vision $VISION, $PARALLEL parallel slot(s), $drafter_word, conversation cache $cache_word, stream-experts $STREAM_EXPERTS, prompt-attn-esimd $PROMPT_ATTN_ESIMD, bmg-gguf-dev-i8 $BMG_GGUF_DEV_I8"
 say "  DFlash2  DRAFTING=dflash2 $0   (faster single request, forces PARALLEL=1)"
 say "  Back to 0.2.28: ~/bin/strata-qwen4   (stops this container, starts the 0.2.28 volume)"
 say "  Monitor  docker exec -it strata strata monitor"
